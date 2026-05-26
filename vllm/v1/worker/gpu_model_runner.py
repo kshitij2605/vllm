@@ -878,6 +878,12 @@ class GPUModelRunner(
                     device="cpu",
                     pin_memory=self.pin_memory,
                 )
+                if self.use_async_spec_decode:
+                    self._valid_sampled_token_count_buffer = torch.zeros(
+                        self.max_num_reqs,
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
 
         # Model weight offloader
         # Make sure this is called before any get_offloader call
@@ -1726,9 +1732,13 @@ class GPUModelRunner(
         max_flattened_index = -1
         total_num_spec_tokens = 0
 
+        prev_batch_size = self.input_batch.prev_sampled_token_ids.shape[0]
+
         for cur_index in range(num_reqs):
             prev_index = prev_positions[cur_index]
             if prev_index < 0:
+                continue
+            if prev_index >= prev_batch_size:
                 continue
             prev_indices.append(prev_index)
             req_id = self.input_batch.req_ids[cur_index]
@@ -4702,8 +4712,14 @@ class GPUModelRunner(
             self.valid_sampled_token_count_event.record()
 
         if self.use_async_spec_decode:
-            # Stash for GPU-side correction in _prepare_inputs.
-            self.valid_sampled_token_count_gpu = valid_sampled_tokens_count
+            # Copy into padded buffer to prevent index-OOB when the
+            # batch shrinks between steps (gather_indices from
+            # prev_req_id_to_index always land inside max_num_reqs).
+            buf = self._valid_sampled_token_count_buffer
+            n = valid_sampled_tokens_count.shape[0]
+            buf[:n].copy_(valid_sampled_tokens_count)
+            buf[n:].zero_()
+            self.valid_sampled_token_count_gpu = buf
         self.input_batch.prev_sampled_token_ids = next_token_ids.unsqueeze(1)
 
     def _get_valid_sampled_token_count(self) -> list[int]:
